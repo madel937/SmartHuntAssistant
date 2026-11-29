@@ -27,7 +27,13 @@ jobs:
         run: |
           mkdir -p source
           unzip -q SmartHuntAssistant_Source_v0.2_CloudBuild.zip -d source
-
+          - name: Overlay new code
+        run: |
+          S=$(find source -name settings.gradle.kts | head -1)
+          D=$(dirname "$S")
+          cp GameAccessibilityService.kt.txt "$D/app/src/main/java/com/example/smarthunt/GameAccessibilityService.kt"
+          cp MainActivity.kt.txt "$D/app/src/main/java/com/example/smarthunt/MainActivity.kt"
+          cp accessibility_service_config.xml.txt "$D/app/src/main/res/xml/accessibility_service_config.xml"
       - name: Find Android project
         id: project
         run: |
