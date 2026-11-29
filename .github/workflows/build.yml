@@ -7,43 +7,51 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout project
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Extract project
+      - name: Extract source
         run: |
           mkdir -p source
           unzip -q SmartHuntAssistant_Source_v0.2_CloudBuild.zip -d source
+          echo "Source files:"
+          find source -maxdepth 4 -type f | head -100
 
       - name: Find Android project
         id: project
         run: |
-          WRAPPER=$(find source -type f -name gradlew -print -quit)
-          if [ -z "$WRAPPER" ]; then
-            echo "Gradle wrapper not found in source archive"
+          SETTINGS=$(find source -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)
+
+          if [ -z "$SETTINGS" ]; then
+            echo "Android Gradle project settings file not found"
             exit 1
           fi
-          echo "dir=$(dirname "$WRAPPER")" >> "$GITHUB_OUTPUT"
+
+          DIR=$(dirname "$SETTINGS")
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Project directory: $DIR"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Build APK
         run: |
           cd "${{ steps.project.outputs.dir }}"
-          chmod +x gradlew
-          ./gradlew assembleDebug
+          gradle assembleDebug --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
