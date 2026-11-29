@@ -27,7 +27,7 @@ jobs:
         run: |
           mkdir -p source
           unzip -q SmartHuntAssistant_Source_v0.2_CloudBuild.zip -d source
-          - name: Overlay new code
+      - name: Overlay new code
         run: |
           S=$(find source -name settings.gradle.kts | head -1)
           D=$(dirname "$S")
