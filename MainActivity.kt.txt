@@ -1,0 +1,137 @@
+package com.example.smarthunt
+
+import android.app.Activity
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.widget.*
+
+class MainActivity : Activity() {
+    private lateinit var hpValue: TextView
+    private lateinit var status: TextView
+    private val coordViews = HashMap<String, TextView>()
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val refresh = object : Runnable {
+        override fun run() {
+            val svc = GameAccessibilityService.instance
+            status.text = if (svc == null) "الحالة: فعّل الخدمة من إعدادات Accessibility أولاً"
+            else "الحالة: " + GameAccessibilityService.status
+            for ((k, tv) in coordViews) {
+                tv.text = "%.3f , %.3f".format(Cfg.x(this@MainActivity, k), Cfg.y(this@MainActivity, k))
+            }
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    override fun onResume() { super.onResume(); handler.post(refresh) }
+    override fun onPause() { handler.removeCallbacks(refresh); super.onPause() }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 36, 28, 24)
+        }
+        layout.addView(TextView(this).apply { text = "Smart Hunt Assistant 0.2"; textSize = 24f })
+        layout.addView(TextView(this).apply {
+            text = "هجوم بمهارات 1-6، بوف 7 و8 بالتوقيت، وعلاج لما الدم ينزل. نسخة تجريبية محتاجة معايرة."
+            textSize = 15f
+            setPadding(0, 12, 0, 20)
+        })
+
+        layout.addView(TextView(this).apply { text = "ابدأ العلاج لما الدم ينزل عن" })
+        hpValue = TextView(this).apply { text = "${Cfg.threshold(this@MainActivity)}%"; textSize = 20f }
+        layout.addView(hpValue)
+        layout.addView(SeekBar(this).apply {
+            max = 80
+            progress = Cfg.threshold(this@MainActivity) - 20
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, user: Boolean) {
+                    hpValue.text = "${p + 20}%"
+                    Cfg.setThreshold(this@MainActivity, p + 20)
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        })
+
+        for (n in 7..8) {
+            layout.addView(TextView(this).apply {
+                text = "مهارة $n (بوف): كرر كل كام دقيقة (0 = مقفول)"
+                setPadding(0, 12, 0, 0)
+            })
+            layout.addView(EditText(this).apply {
+                setText(Cfg.buffMin(this@MainActivity, n).toString())
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                addTextChangedListener(object : android.text.TextWatcher {
+                    override fun afterTextChanged(s: android.text.Editable?) {
+                        Cfg.setBuffMin(this@MainActivity, n, s.toString().toIntOrNull() ?: 0)
+                    }
+                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                })
+            })
+        }
+
+        status = TextView(this).apply { setPadding(0, 22, 0, 18); textSize = 16f }
+        layout.addView(status)
+
+        layout.addView(Button(this).apply {
+            text = "1) فتح إعدادات Accessibility"
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        })
+        layout.addView(Button(this).apply {
+            text = "2) اختبار قراءة الدم (بعد 6 ثواني، افتح اللعبة)"
+            setOnClickListener {
+                val s = GameAccessibilityService.instance
+                if (s == null) toast("فعّل الخدمة الأول")
+                else { toast("افتح اللعبة دلوقتي"); handler.postDelayed({ s.testHp() }, 6000) }
+            }
+        })
+        layout.addView(Button(this).apply {
+            text = "3) بدء / إيقاف البوت (بعد 6 ثواني ابدأ، افتح اللعبة)"
+            setOnClickListener {
+                val s = GameAccessibilityService.instance
+                if (s == null) toast("فعّل الخدمة الأول")
+                else if (GameAccessibilityService.prototypeEnabled) s.stopBot()
+                else { toast("افتح اللعبة دلوقتي"); handler.postDelayed({ s.startBot() }, 6000) }
+            }
+        })
+
+        layout.addView(TextView(this).apply {
+            text = "\nالمعايرة: دوس على الزرار، وفي خلال 6 ثواني افتح اللعبة (بالعرض). هتظهر طبقة شفافة، دوس على المكان المطلوب مرة واحدة."
+            textSize = 14f
+        })
+        for (item in Cfg.items) {
+            val key = item[0] as String
+            val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 10, 0, 0) }
+            row.addView(TextView(this).apply { text = item[1] as String })
+            val coord = TextView(this)
+            coordViews[key] = coord
+            row.addView(coord)
+            row.addView(Button(this).apply {
+                text = "معايرة"
+                setOnClickListener {
+                    val s = GameAccessibilityService.instance
+                    if (s == null) toast("فعّل الخدمة الأول")
+                    else { toast("افتح اللعبة دلوقتي"); handler.postDelayed({ s.startCalibration(key) }, 6000) }
+                }
+            })
+            layout.addView(row)
+        }
+        layout.addView(Button(this).apply {
+            text = "رجوع للقيم الافتراضية"
+            setOnClickListener { Cfg.reset(this@MainActivity); toast("تم") }
+        })
+        layout.addView(TextView(this).apply {
+            text = "\nتنبيه: تجريبية ولم تُختبر على لعبتك. لو اللعبة بتمنع لقطات الشاشة مش هتشتغل. اللعبة ممكن تعتبر الأتمتة مخالفة، استخدمها على مسؤوليتك."
+            textSize = 13f
+        })
+        setContentView(ScrollView(this).apply { addView(layout) })
+    }
+
+    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+}

@@ -1,0 +1,295 @@
+package com.example.smarthunt
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.Display
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.widget.TextView
+import android.widget.Toast
+
+/** كل الإعدادات والأماكن (نسب من عرض/ارتفاع الشاشة) */
+object Cfg {
+    // key, label, default x, default y (fractions, from a 1600x720 screenshot)
+    val items = listOf(
+        arrayOf("hp_left", "بداية شريط الدم (أقصى الشمال، والدم كامل)", 0.060f, 0.049f),
+        arrayOf("hp_right", "نهاية شريط الدم (أقصى اليمين، والدم كامل)", 0.168f, 0.049f),
+        arrayOf("w1", "سلاح 1 (هجوم)", 0.824f, 0.601f),
+        arrayOf("w2", "سلاح 2 (علاج)", 0.869f, 0.601f),
+        arrayOf("heal1", "مهارة العلاج 1 (بعد تبديل سلاح 2)", 0.725f, 0.794f),
+        arrayOf("heal2", "مهارة العلاج 2 (بعد تبديل سلاح 2)", 0.771f, 0.794f),
+        arrayOf("heal3", "مهارة العلاج 3 (بعد تبديل سلاح 2)", 0.816f, 0.794f),
+        arrayOf("heal4", "مهارة العلاج 4 (بعد تبديل سلاح 2)", 0.861f, 0.794f),
+        arrayOf("heal5", "مهارة العلاج 5 (بعد تبديل سلاح 2)", 0.709f, 0.906f),
+        arrayOf("heal6", "مهارة العلاج 6 (بعد تبديل سلاح 2)", 0.755f, 0.906f),
+        arrayOf("atk1", "مهارة هجوم 1 (سلاح 1)", 0.725f, 0.794f),
+        arrayOf("atk2", "مهارة هجوم 2 (سلاح 1)", 0.771f, 0.794f),
+        arrayOf("atk3", "مهارة هجوم 3 (سلاح 1)", 0.816f, 0.794f),
+        arrayOf("atk4", "مهارة هجوم 4 (سلاح 1)", 0.861f, 0.794f),
+        arrayOf("atk5", "مهارة هجوم 5 (سلاح 1)", 0.709f, 0.906f),
+        arrayOf("atk6", "مهارة هجوم 6 (سلاح 1)", 0.755f, 0.906f),
+        arrayOf("buff7", "مهارة 7 (بوف، سلاح 1)", 0.801f, 0.906f),
+        arrayOf("buff8", "مهارة 8 (بوف، سلاح 1)", 0.846f, 0.906f)
+    )
+
+    fun prefs(c: Context) = c.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+    fun label(key: String) = items.first { it[0] == key }[1] as String
+    fun x(c: Context, key: String): Float =
+        prefs(c).getFloat(key + "_x", items.first { it[0] == key }[2] as Float)
+    fun y(c: Context, key: String): Float =
+        prefs(c).getFloat(key + "_y", items.first { it[0] == key }[3] as Float)
+    fun save(c: Context, key: String, x: Float, y: Float) {
+        prefs(c).edit().putFloat(key + "_x", x).putFloat(key + "_y", y).apply()
+    }
+    fun reset(c: Context) { prefs(c).edit().clear().apply() }
+
+    fun threshold(c: Context): Int = prefs(c).getInt("threshold", 40)
+    fun setThreshold(c: Context, v: Int) { prefs(c).edit().putInt("threshold", v).apply() }
+    fun buffMin(c: Context, n: Int): Int = prefs(c).getInt("buff${n}_min", 5)
+    fun setBuffMin(c: Context, n: Int, v: Int) { prefs(c).edit().putInt("buff${n}_min", v).apply() }
+}
+
+class GameAccessibilityService : AccessibilityService() {
+    companion object {
+        @Volatile var instance: GameAccessibilityService? = null
+        @Volatile var prototypeEnabled: Boolean = false
+        @Volatile var status: String = "متوقف"
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var busy = false
+    private var shotPending = false
+    private var atkIdx = 0
+    private var lastHeal = 0L
+    private var lastBuff7 = 0L
+    private var lastBuff8 = 0L
+    private var overlay: TextView? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        Log.i("SmartHunt", "Accessibility service connected")
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+    override fun onInterrupt() { stopBot() }
+
+    fun togglePrototype() { if (prototypeEnabled) stopBot() else startBot() }
+
+    fun startBot() {
+        if (Build.VERSION.SDK_INT < 30) {
+            status = "محتاج أندرويد 11 أو أحدث لقراءة الشاشة"
+            return
+        }
+        prototypeEnabled = true
+        busy = false
+        shotPending = false
+        lastBuff7 = 0L
+        lastBuff8 = 0L
+        status = "شغال... بقرا شريط الدم"
+        handler.removeCallbacks(tickRunnable)
+        handler.post(tickRunnable)
+    }
+
+    fun stopBot() {
+        prototypeEnabled = false
+        busy = false
+        handler.removeCallbacks(tickRunnable)
+        status = "متوقف"
+    }
+
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            if (!prototypeEnabled) return
+            tick()
+            handler.postDelayed(this, 700)
+        }
+    }
+
+    private fun screenSize(): Pair<Int, Int> {
+        val dm = DisplayMetrics()
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(dm)
+        return Pair(dm.widthPixels, dm.heightPixels)
+    }
+
+    private fun tick() {
+        if (busy || shotPending) return
+        readHp { hp ->
+            if (!prototypeEnabled || busy) return@readHp
+            if (hp < 0f) {
+                status = "مش شايف شريط الدم (تأكد إنك في اللعبة وعايرت الشريط)"
+                return@readHp
+            }
+            val pct = (hp * 100).toInt()
+            val th = Cfg.threshold(this)
+            val now = SystemClock.uptimeMillis()
+            val steps = mutableListOf<Pair<String, Long>>()
+            if (pct < th && now - lastHeal > 3000) {
+                status = "الدم $pct% - علاج"
+                lastHeal = now
+                steps.add(Pair("w2", 600L))
+                for (i in 1..6) steps.add(Pair("heal$i", 600L))
+                steps.add(Pair("w1", 600L))
+            } else {
+                status = "الدم $pct% - هجوم"
+                val m7 = Cfg.buffMin(this, 7)
+                val m8 = Cfg.buffMin(this, 8)
+                if (m7 > 0 && (lastBuff7 == 0L || now - lastBuff7 > m7 * 60000L)) {
+                    lastBuff7 = now
+                    steps.add(Pair("buff7", 900L))
+                }
+                if (m8 > 0 && (lastBuff8 == 0L || now - lastBuff8 > m8 * 60000L)) {
+                    lastBuff8 = now
+                    steps.add(Pair("buff8", 900L))
+                }
+                steps.add(Pair("atk${atkIdx % 6 + 1}", 450L))
+                atkIdx++
+            }
+            runSteps(steps, 0)
+        }
+    }
+
+    private fun runSteps(steps: List<Pair<String, Long>>, i: Int) {
+        if (!prototypeEnabled || i >= steps.size) { busy = false; return }
+        busy = true
+        val (w, h) = screenSize()
+        val key = steps[i].first
+        val wait = steps[i].second
+        val px = Cfg.x(this, key) * w
+        val py = Cfg.y(this, key) * h
+        val next = Runnable { runSteps(steps, i + 1) }
+        val path = Path().apply { moveTo(px, py) }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 60)).build()
+        val ok = dispatchGesture(g, object : GestureResultCallback() {
+            override fun onCompleted(d: GestureDescription?) { handler.postDelayed(next, wait) }
+            override fun onCancelled(d: GestureDescription?) { handler.postDelayed(next, wait) }
+        }, null)
+        if (!ok) handler.postDelayed(next, wait)
+    }
+
+    /** يرجع نسبة الدم 0..1، أو -1 لو مش شايف الشريط */
+    private fun readHp(cb: (Float) -> Unit) {
+        if (Build.VERSION.SDK_INT < 30) { cb(-1f); return }
+        shotPending = true
+        takeScreenshot(Display.DEFAULT_DISPLAY, applicationContext.mainExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(result: ScreenshotResult) {
+                    shotPending = false
+                    var hp = -1f
+                    try {
+                        val hb = result.hardwareBuffer
+                        val hw = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
+                        val bmp = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                        hb.close()
+                        if (bmp != null) hp = computeHp(bmp)
+                    } catch (e: Exception) {
+                        Log.e("SmartHunt", "screenshot error", e)
+                    }
+                    cb(hp)
+                }
+                override fun onFailure(errorCode: Int) {
+                    shotPending = false
+                    status = "فشل أخذ لقطة الشاشة (كود $errorCode). ممكن اللعبة بتمنعها."
+                    cb(-1f)
+                }
+            })
+    }
+
+    private fun isRed(c: Int): Boolean {
+        val r = Color.red(c); val g = Color.green(c); val b = Color.blue(c)
+        return r >= 90 && g < 95 && b < 95 && r > g * 2 && r > b * 2
+    }
+
+    private fun computeHp(bmp: Bitmap): Float {
+        val w = bmp.width; val h = bmp.height
+        val lx = (Cfg.x(this, "hp_left") * w).toInt()
+        val rx = (Cfg.x(this, "hp_right") * w).toInt()
+        val cy = (Cfg.y(this, "hp_left") * h).toInt()
+        if (rx - lx < 20) return -1f
+        var best = -1
+        for (dy in -3..3) {
+            val y = cy + dy
+            if (y < 0 || y >= h) continue
+            var x = minOf(rx, w - 1)
+            while (x >= lx) {
+                if (isRed(bmp.getPixel(x, y))) { if (x > best) best = x; break }
+                x--
+            }
+        }
+        if (best < 0) return -1f
+        return ((best - lx).toFloat() / (rx - lx)).coerceIn(0f, 1f)
+    }
+
+    /** اختبار: يقرا الدم مرة واحدة ويقولك الرقم */
+    fun testHp() {
+        if (Build.VERSION.SDK_INT < 30) {
+            Toast.makeText(this, "محتاج أندرويد 11 أو أحدث", Toast.LENGTH_LONG).show(); return
+        }
+        readHp { hp ->
+            val msg = if (hp < 0f) "مش شايف شريط الدم. عايره من جديد" else "الدم المقروء: ${(hp * 100).toInt()}%"
+            status = msg
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** يظهر طبقة شفافة، وأول لمسة تتسجل كمكان للزرار */
+    fun startCalibration(key: String) {
+        removeOverlay()
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val tv = TextView(this).apply {
+            text = "اضغط على: " + Cfg.label(key)
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0x66000000)
+            gravity = Gravity.CENTER
+            textSize = 20f
+            setOnTouchListener { _, e ->
+                if (e.action == MotionEvent.ACTION_DOWN) {
+                    val (w, h) = screenSize()
+                    Cfg.save(this@GameAccessibilityService, key, e.rawX / w, e.rawY / h)
+                    removeOverlay()
+                    Toast.makeText(this@GameAccessibilityService, "تم الحفظ", Toast.LENGTH_SHORT).show()
+                }
+                true
+            }
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT)
+        wm.addView(tv, lp)
+        overlay = tv
+    }
+
+    private fun removeOverlay() {
+        overlay?.let {
+            try { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it) } catch (e: Exception) {}
+        }
+        overlay = null
+    }
+
+    override fun onDestroy() {
+        stopBot()
+        removeOverlay()
+        instance = null
+        super.onDestroy()
+    }
+}
