@@ -1,0 +1,817 @@
+package com.example.smarthunt
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.Display
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.widget.TextView
+import android.widget.Toast
+
+/** مهارة واحدة في بار المهارات */
+class Skill(val id: Int, val kind: Int, val title: String)
+
+/** مكان على الشاشة بيتعاير (نسب من عرض/ارتفاع الشاشة) */
+class Place(val key: String, val label: String, val dx: Float, val dy: Float)
+
+/**
+ * الإعدادات كلها محفوظة لكل بروفايل لوحده (كليرك / ويزارد).
+ * كل مفتاح مخزن باسم p<رقم البروفايل>_<المفتاح>.
+ */
+object Cfg {
+    const val KIND_ATTACK = 0
+    const val KIND_HEAL = 1
+    const val PROFILE_COUNT = 6
+
+    val profileNames = arrayOf("كليرك", "ويزارد", "بروفايل 3", "بروفايل 4", "بروفايل 5", "بروفايل 6")
+
+    // أنواع الهدف
+    const val TARGET_NONE = 0
+    const val TARGET_NORMAL = 1
+    const val TARGET_BIG = 2
+    const val TARGET_CHAMP = 3
+    const val TARGET_GROUP = 4
+    val targetNames = arrayOf("يدوي", "عادي", "كبير", "شامبيون", "مجموعة")
+
+    /** 8 مهارات هجوم (سلاح 1) + 6 مهارات علاج (سلاح 2) */
+    val skills: List<Skill> = run {
+        val l = ArrayList<Skill>()
+        for (i in 1..8) l.add(Skill(i - 1, KIND_ATTACK, "مهارة هجوم $i"))
+        for (i in 1..6) l.add(Skill(7 + i, KIND_HEAL, "مهارة علاج $i"))
+        l
+    }
+
+    /** كل الأماكن اللي بتتعاير: شريط الدم، السلاحين، و14 خانة مهارة */
+    val places: List<Place> = run {
+        val l = ArrayList<Place>()
+        l.add(Place("hp_left", "بداية شريط الدم (أقصى الشمال، والدم كامل)", 0.060f, 0.049f))
+        l.add(Place("hp_right", "نهاية شريط الدم (أقصى اليمين، والدم كامل)", 0.168f, 0.049f))
+        l.add(Place("w1", "سلاح 1 (هجوم)", 0.824f, 0.601f))
+        l.add(Place("w2", "سلاح 2 (علاج)", 0.869f, 0.601f))
+        val dx = floatArrayOf(0.725f, 0.771f, 0.816f, 0.861f, 0.709f, 0.755f, 0.801f, 0.846f)
+        val dy = floatArrayOf(0.794f, 0.794f, 0.794f, 0.794f, 0.906f, 0.906f, 0.906f, 0.906f)
+        for (i in 0..7) l.add(Place("s$i", "خانة المهارة ${i + 1}", dx[i], dy[i]))
+        for (i in 8..13) l.add(Place("s$i", "خانة المهارة ${i + 1}", dx[i - 8], dy[i - 8]))
+        l.add(Place("e0", "زرار إضافي 1 (هدف تالي / كروس هير)", 0.911f, 0.801f))
+        l.add(Place("e1", "زرار إضافي 2 (لمّ الغنائم)", 0.5f, 0.5f))
+        l.add(Place("e2", "زرار إضافي 3 (بعث / إحياء)", 0.5f, 0.5f))
+        l
+    }
+
+    fun prefs(c: Context) = c.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+
+    fun profile(c: Context): Int = prefs(c).getInt("profile", 0).coerceIn(0, PROFILE_COUNT - 1)
+    fun setProfile(c: Context, p: Int) {
+        prefs(c).edit().putInt("profile", p.coerceIn(0, PROFILE_COUNT - 1)).apply()
+    }
+
+    fun profileName(c: Context, p: Int): String {
+        val n = prefs(c).getString("p" + p + "_name", null)
+        if (n != null && n.isNotBlank()) return n
+        return profileNames[p.coerceIn(0, PROFILE_COUNT - 1)]
+    }
+
+    fun setProfileName(c: Context, p: Int, v: String) {
+        prefs(c).edit().putString("p" + p + "_name", v).apply()
+    }
+
+    /** بروفايل مستخدم = فيه إعدادات محفوظة (0 و1 دايمًا محسوبين) */
+    fun isProfileUsed(c: Context, p: Int): Boolean {
+        if (p < 2) return true
+        val prefix = "p" + p + "_"
+        for (key in prefs(c).all.keys) if (key.startsWith(prefix)) return true
+        return false
+    }
+
+    /** ينسخ كل إعدادات بروفايل لبروفايل تاني (أماكن + مهارات + أرقام) */
+    fun duplicateProfile(c: Context, from: Int, to: Int) {
+        if (from == to) return
+        val p = prefs(c)
+        val fromPrefix = "p" + from + "_"
+        val toPrefix = "p" + to + "_"
+        val e = p.edit()
+        for (key in p.all.keys) if (key.startsWith(toPrefix)) e.remove(key)
+        for ((key, value) in p.all) {
+            if (!key.startsWith(fromPrefix)) continue
+            val nk = toPrefix + key.substring(fromPrefix.length)
+            when (value) {
+                is Boolean -> e.putBoolean(nk, value)
+                is Int -> e.putInt(nk, value)
+                is Float -> e.putFloat(nk, value)
+                is Long -> e.putLong(nk, value)
+                is String -> e.putString(nk, value)
+            }
+        }
+        e.putString(toPrefix + "name", profileName(c, from) + " 2")
+        e.apply()
+    }
+
+    // ===== نوع الهدف والوضع التلقائي =====
+    fun targetType(c: Context, p: Int): Int = prefs(c).getInt("p" + p + "_target", TARGET_NONE)
+    fun setTargetType(c: Context, p: Int, v: Int) {
+        prefs(c).edit().putInt("p" + p + "_target", v).apply()
+    }
+
+    fun autoMode(c: Context): Boolean = prefs(c).getBoolean("auto_mode", false)
+    fun setAutoMode(c: Context, v: Boolean) { prefs(c).edit().putBoolean("auto_mode", v).apply() }
+
+    fun chipOn(c: Context): Boolean = prefs(c).getBoolean("chip_on", false)
+    fun setChipOn(c: Context, v: Boolean) { prefs(c).edit().putBoolean("chip_on", v).apply() }
+
+    fun bigBar(c: Context): Int = prefs(c).getInt("auto_big", 30)
+    fun setBigBar(c: Context, v: Int) { prefs(c).edit().putInt("auto_big", v.coerceIn(5, 100)).apply() }
+
+    fun champBar(c: Context): Int = prefs(c).getInt("auto_champ", 55)
+    fun setChampBar(c: Context, v: Int) { prefs(c).edit().putInt("auto_champ", v.coerceIn(5, 100)).apply() }
+
+    fun groupCount(c: Context): Int = prefs(c).getInt("auto_group", 3)
+    fun setGroupCount(c: Context, v: Int) { prefs(c).edit().putInt("auto_group", v.coerceIn(2, 12)).apply() }
+
+    fun scanTop(c: Context): Int = prefs(c).getInt("scan_top", 6)
+    fun setScanTop(c: Context, v: Int) { prefs(c).edit().putInt("scan_top", v.coerceIn(0, 60)).apply() }
+
+    fun scanBottom(c: Context): Int = prefs(c).getInt("scan_bottom", 45)
+    fun setScanBottom(c: Context, v: Int) { prefs(c).edit().putInt("scan_bottom", v.coerceIn(10, 90)).apply() }
+
+    /** البروفايل اللي نوعه مطابق للنوع المكتشف */
+    fun profileForTarget(c: Context, type: Int): Int {
+        for (p in 0 until PROFILE_COUNT) {
+            if (Cfg.isProfileUsed(c, p) && Cfg.targetType(c, p) == type) return p
+        }
+        return -1
+    }
+
+    private fun k(c: Context, key: String): String = "p" + profile(c) + "_" + key
+
+    fun place(key: String): Place = places.first { it.key == key }
+
+    fun x(c: Context, key: String): Float = prefs(c).getFloat(k(c, key + "_x"), place(key).dx)
+    fun y(c: Context, key: String): Float = prefs(c).getFloat(k(c, key + "_y"), place(key).dy)
+    fun save(c: Context, key: String, x: Float, y: Float) {
+        prefs(c).edit().putFloat(k(c, key + "_x"), x).putFloat(k(c, key + "_y"), y).apply()
+    }
+
+    /** يمسح إعدادات البروفايل الحالي بس */
+    fun resetProfile(c: Context) {
+        val p = prefs(c)
+        val prefix = "p" + profile(c) + "_"
+        val e = p.edit()
+        for (key in p.all.keys) if (key.startsWith(prefix)) e.remove(key)
+        e.apply()
+    }
+
+    /** ينسخ أماكن الأزرار من بروفايل تاني (لو البار واحد في الشخصيتين) */
+    fun copyPlaces(c: Context, from: Int) {
+        val p = prefs(c)
+        val e = p.edit()
+        val toPrefix = "p" + profile(c) + "_"
+        val fromPrefix = "p" + from + "_"
+        for (pl in places) {
+            for (suffix in arrayOf("_x", "_y")) {
+                val v = p.getFloat(fromPrefix + pl.key + suffix, -1f)
+                if (v >= 0f) e.putFloat(toPrefix + pl.key + suffix, v)
+            }
+        }
+        e.apply()
+    }
+
+    // ===== إعدادات عامة (لكل بروفايل) =====
+    fun healTh(c: Context): Int = prefs(c).getInt(k(c, "heal_th"), 50)
+    fun setHealTh(c: Context, v: Int) { prefs(c).edit().putInt(k(c, "heal_th"), v).apply() }
+
+    fun safeTh(c: Context): Int = prefs(c).getInt(k(c, "safe_th"), 70)
+    fun setSafeTh(c: Context, v: Int) { prefs(c).edit().putInt(k(c, "safe_th"), v).apply() }
+
+    fun tapMs(c: Context): Int = prefs(c).getInt(k(c, "tap_ms"), 90)
+    fun setTapMs(c: Context, v: Int) { prefs(c).edit().putInt(k(c, "tap_ms"), v.coerceIn(40, 400)).apply() }
+
+    fun swapDelay(c: Context): Int = prefs(c).getInt(k(c, "swap_ms"), 1200)
+    fun setSwapDelay(c: Context, v: Int) { prefs(c).edit().putInt(k(c, "swap_ms"), v.coerceIn(300, 4000)).apply() }
+
+    fun readMs(c: Context): Int = prefs(c).getInt(k(c, "read_ms"), 600)
+    fun setReadMs(c: Context, v: Int) { prefs(c).edit().putInt(k(c, "read_ms"), v.coerceIn(500, 3000)).apply() }
+
+    fun iconCheck(c: Context): Boolean = prefs(c).getBoolean(k(c, "icon_check"), false)
+    fun setIconCheck(c: Context, v: Boolean) { prefs(c).edit().putBoolean(k(c, "icon_check"), v).apply() }
+
+    fun iconSat(c: Context): Int = prefs(c).getInt(k(c, "icon_sat"), 26)
+    fun setIconSat(c: Context, v: Int) { prefs(c).edit().putInt(k(c, "icon_sat"), v.coerceIn(0, 120)).apply() }
+
+    // ===== إعدادات كل مهارة =====
+    private fun defDelay(s: Skill): Int = if (s.kind == KIND_ATTACK) 800 else 900
+    private fun defCd(s: Skill): Int = when {
+        s.kind == KIND_HEAL -> 6
+        s.id >= 6 -> 600   // بوف 7 و8: مرة كل مدة البوف
+        else -> 4
+    }
+    private fun defOrder(s: Skill): Int = if (s.kind == KIND_ATTACK) s.id + 1 else s.id - 7
+    private fun defOn(s: Skill): Boolean = true
+
+    fun sName(c: Context, id: Int): String = prefs(c).getString(k(c, "s${id}_name"), skills[id].title) ?: skills[id].title
+    fun setSName(c: Context, id: Int, v: String) { prefs(c).edit().putString(k(c, "s${id}_name"), v).apply() }
+
+    fun sOn(c: Context, id: Int): Boolean = prefs(c).getBoolean(k(c, "s${id}_on"), defOn(skills[id]))
+    fun setSOn(c: Context, id: Int, v: Boolean) { prefs(c).edit().putBoolean(k(c, "s${id}_on"), v).apply() }
+
+    fun sOrd(c: Context, id: Int): Int = prefs(c).getInt(k(c, "s${id}_ord"), defOrder(skills[id]))
+    fun setSOrd(c: Context, id: Int, v: Int) { prefs(c).edit().putInt(k(c, "s${id}_ord"), v).apply() }
+
+    fun sDelay(c: Context, id: Int): Int = prefs(c).getInt(k(c, "s${id}_delay"), defDelay(skills[id]))
+    fun setSDelay(c: Context, id: Int, v: Int) { prefs(c).edit().putInt(k(c, "s${id}_delay"), v.coerceIn(100, 10000)).apply() }
+
+    fun sCd(c: Context, id: Int): Int = prefs(c).getInt(k(c, "s${id}_cd"), defCd(skills[id]))
+    fun setSCd(c: Context, id: Int, v: Int) { prefs(c).edit().putInt(k(c, "s${id}_cd"), v.coerceIn(0, 3600)).apply() }
+
+    /** للعلاج بس: استخدم المهارة لما الدم أقل من النسبة دي (100 = دايمًا) */
+    fun sHp(c: Context, id: Int): Int = prefs(c).getInt(k(c, "s${id}_hp"), 100)
+    fun setSHp(c: Context, id: Int, v: Int) { prefs(c).edit().putInt(k(c, "s${id}_hp"), v.coerceIn(1, 100)).apply() }
+
+    // ===== أزرار إضافية (هدف تالي / غنائم / بعث) =====
+    private val extraDefNames = arrayOf("هدف تالي", "لمّ الغنائم", "بعث / إحياء")
+    private val extraDefSec = intArrayOf(5, 20, 8)
+
+    fun eOn(c: Context, i: Int): Boolean = prefs(c).getBoolean(k(c, "e${i}_on"), i == 0)
+    fun setEOn(c: Context, i: Int, v: Boolean) { prefs(c).edit().putBoolean(k(c, "e${i}_on"), v).apply() }
+
+    fun eName(c: Context, i: Int): String =
+        prefs(c).getString(k(c, "e${i}_name"), extraDefNames[i]) ?: extraDefNames[i]
+    fun setEName(c: Context, i: Int, v: String) { prefs(c).edit().putString(k(c, "e${i}_name"), v).apply() }
+
+    fun eSec(c: Context, i: Int): Int = prefs(c).getInt(k(c, "e${i}_sec"), extraDefSec[i])
+    fun setESec(c: Context, i: Int, v: Int) { prefs(c).edit().putInt(k(c, "e${i}_sec"), v.coerceIn(0, 600)).apply() }
+
+    fun eDead(c: Context, i: Int): Boolean = prefs(c).getBoolean(k(c, "e${i}_dead"), i == 2)
+    fun setEDead(c: Context, i: Int, v: Boolean) { prefs(c).edit().putBoolean(k(c, "e${i}_dead"), v).apply() }
+
+    /**
+     * ينقل معايرة النسخة القديمة (0.2) للبروفايل الأول، عشان مايعيدش المعايرة من الأول.
+     * بيشتغل مرة واحدة بس.
+     */
+    fun migrateLegacy(c: Context) {
+        val p = prefs(c)
+        if (p.getBoolean("migrated_v3", false)) return
+        val e = p.edit()
+        val pairs = listOf(
+            "hp_left" to "hp_left", "hp_right" to "hp_right",
+            "w1" to "w1", "w2" to "w2",
+            "atk1" to "s0", "atk2" to "s1", "atk3" to "s2", "atk4" to "s3",
+            "atk5" to "s4", "atk6" to "s5", "buff7" to "s6", "buff8" to "s7",
+            "heal1" to "s8", "heal2" to "s9", "heal3" to "s10", "heal4" to "s11",
+            "heal5" to "s12", "heal6" to "s13"
+        )
+        for ((oldKey, newKey) in pairs) {
+            val px = p.getFloat(oldKey + "_x", -1f)
+            val py = p.getFloat(oldKey + "_y", -1f)
+            if (px >= 0f && py >= 0f) {
+                e.putFloat("p0_" + newKey + "_x", px)
+                e.putFloat("p0_" + newKey + "_y", py)
+            }
+        }
+        val oldTh = p.getInt("threshold", -1)
+        if (oldTh > 0) {
+            e.putInt("p0_heal_th", oldTh)
+            e.putInt("p0_safe_th", (oldTh + 20).coerceAtMost(95))
+        }
+        e.putBoolean("migrated_v3", true)
+        e.apply()
+    }
+}
+
+class GameAccessibilityService : AccessibilityService() {
+    companion object {
+        @Volatile var instance: GameAccessibilityService? = null
+        @Volatile var running: Boolean = false
+        @Volatile var status: String = "متوقف"
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var capturing = false
+    private var tapping = false
+    private var healing = false
+    private var healStartedAt = 0L
+    private var deadSince = 0L
+    private var lastDetectAt = 0L
+    private var lastDetected = 0
+    private val lastExtra = LongArray(3)
+    private var nextActionAt = 0L
+    private var lastCaptureAt = 0L
+    private val lastUse = LongArray(Cfg.skills.size)
+    private var overlay: TextView? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        Log.i("SmartHunt", "Accessibility service connected")
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+    override fun onInterrupt() { stopBot() }
+
+    fun toggle() { if (running) stopBot() else startBot() }
+
+    fun startBot() {
+        if (Build.VERSION.SDK_INT < 30) {
+            status = "محتاج أندرويد 11 أو أحدث لقراءة الشاشة"
+            return
+        }
+        running = true
+        healing = false
+        tapping = false
+        capturing = false
+        nextActionAt = 0L
+        lastCaptureAt = 0L
+        for (i in lastUse.indices) lastUse[i] = 0L
+        healStartedAt = 0L
+        deadSince = 0L
+        lastDetectAt = 0L
+        for (i in lastExtra.indices) lastExtra[i] = 0L
+        status = "شغال... بقرا شريط الدم"
+        if (Cfg.chipOn(this)) showFloating()
+        handler.removeCallbacks(loop)
+        handler.post(loop)
+    }
+
+    fun stopBot() {
+        running = false
+        tapping = false
+        handler.removeCallbacks(loop)
+        hideFloating()
+        status = "متوقف"
+    }
+
+    /** زرار صغير فوق في اللعبة (اختياري): بيبين الوضع الحالي، ودوس عليه يبدله */
+    private var floatView: TextView? = null
+
+    private fun showFloating() {
+        if (floatView != null) return
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val tv = TextView(this).apply {
+            text = "الوضع: " + Cfg.profileName(this@GameAccessibilityService, Cfg.profile(this@GameAccessibilityService))
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0x99000000.toInt())
+            textSize = 13f
+            setPadding(28, 10, 28, 10)
+            setOnClickListener { switchProfileNext() }
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT)
+        lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        lp.y = 10
+        try {
+            wm.addView(tv, lp)
+            floatView = tv
+        } catch (e: Exception) {
+            Log.e("SmartHunt", "float", e)
+        }
+    }
+
+    private fun hideFloating() {
+        floatView?.let {
+            try {
+                (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it)
+            } catch (e: Exception) {
+            }
+        }
+        floatView = null
+    }
+
+    fun switchProfileNext() {
+        val cur = Cfg.profile(this)
+        var next = -1
+        for (step in 1..Cfg.PROFILE_COUNT) {
+            val p = (cur + step) % Cfg.PROFILE_COUNT
+            if (Cfg.isProfileUsed(this, p)) { next = p; break }
+        }
+        if (next < 0) next = (cur + 1) % Cfg.PROFILE_COUNT
+        applyProfile(next)
+    }
+
+    private fun applyProfile(p: Int) {
+        Cfg.setProfile(this, p)
+        for (i in lastUse.indices) lastUse[i] = 0L
+        healing = false
+        nextActionAt = 0L
+        floatView?.text = "الوضع: " + Cfg.profileName(this, p)
+        status = "الوضع: " + Cfg.profileName(this, p)
+    }
+
+    /** اللوب الرئيسي: لقطة شاشة، يقرا الدم، يقرر، يضغط، ويستنى */
+    private val loop = object : Runnable {
+        override fun run() {
+            val svc = this@GameAccessibilityService
+            if (!running) return
+            if (tapping) { handler.postDelayed(this, 80); return }
+            if (capturing) { handler.postDelayed(this, 80); return }
+            val now = SystemClock.uptimeMillis()
+            val wait = lastCaptureAt + Cfg.readMs(svc).toLong() - now
+            if (wait > 0) { handler.postDelayed(this, wait); return }
+            lastCaptureAt = now
+            capture { bmp -> onFrame(bmp) }
+        }
+    }
+
+    private fun screenSize(): Pair<Int, Int> {
+        val dm = DisplayMetrics()
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(dm)
+        return Pair(dm.widthPixels, dm.heightPixels)
+    }
+
+    /** لقطة شاشة واحدة بتستخدم لقراءة الدم وحالة أيقونات المهارات */
+    private fun capture(cb: (Bitmap?) -> Unit) {
+        if (Build.VERSION.SDK_INT < 30) { cb(null); return }
+        capturing = true
+        takeScreenshot(Display.DEFAULT_DISPLAY, applicationContext.mainExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(result: ScreenshotResult) {
+                    capturing = false
+                    var bmp: Bitmap? = null
+                    try {
+                        val hb = result.hardwareBuffer
+                        val hw = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
+                        bmp = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                        hb.close()
+                    } catch (e: Exception) {
+                        Log.e("SmartHunt", "screenshot error", e)
+                    }
+                    cb(bmp)
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    capturing = false
+                    // 3 = لسه بدري على لقطة جديدة، نستنى شوية ونحاول تاني
+                    if (errorCode == 3) {
+                        lastCaptureAt = SystemClock.uptimeMillis()
+                        handler.postDelayed(loop, 350)
+                        return
+                    }
+                    status = "فشل أخذ لقطة الشاشة (كود $errorCode). ممكن اللعبة بتمنعها."
+                    cb(null)
+                }
+            })
+    }
+
+    private fun onFrame(bmp: Bitmap?) {
+        if (!running) { bmp?.recycle(); return }
+        if (bmp == null) {
+            handler.postDelayed(loop, 700)
+            return
+        }
+        val hp = computeHp(bmp)
+        if (hp < 0f) {
+            bmp.recycle()
+            status = "مش شايف شريط الدم (تأكد إنك في اللعبة وعاير الشريط)"
+            handler.postDelayed(loop, 700)
+            return
+        }
+        val pct = (hp * 100).toInt()
+        val now = SystemClock.uptimeMillis()
+        applyAuto(bmp, now)
+        if (now < nextActionAt) {
+            bmp.recycle()
+            status = "الدم $pct% - مستني"
+            handler.postDelayed(loop, 120)
+            return
+        }
+
+        // ميت: نبطل مهارات ونستنى البعث
+        if (pct <= 2) {
+            healing = false
+            if (deadSince == 0L) deadSince = now
+            val deadExtra = pickExtra(true, now)
+            if (deadExtra >= 0 && now - deadSince > 4000L) {
+                bmp.recycle()
+                status = "الدم 0% - " + Cfg.eName(this, deadExtra)
+                tap("e$deadExtra", 800L)
+                return
+            }
+            bmp.recycle()
+            status = "الدم 0% - مستني البعث"
+            handler.postDelayed(loop, 700)
+            return
+        }
+        deadSince = 0L
+
+        // أزرار إضافية (هدف تالي، غنائم...)
+        val ex = pickExtra(false, now)
+        if (ex >= 0) {
+            bmp.recycle()
+            status = "الدم $pct% - " + Cfg.eName(this, ex)
+            tap("e$ex", 700L)
+            return
+        }
+
+        val healTh = Cfg.healTh(this)
+        val safeTh = maxOf(Cfg.safeTh(this), healTh + 5)
+
+        if (!healing && pct <= healTh) {
+            healing = true
+            healStartedAt = now
+            bmp.recycle()
+            status = "الدم $pct% - تبديل لسلاح العلاج"
+            tap("w2", Cfg.swapDelay(this).toLong())
+            return
+        }
+        // لو فضل وقت طويل على سلاح الدفاع والدم رجع فوق حد العلاج، نرجع نضرب
+        val healTooLong = healing && pct > healTh && now - healStartedAt > 20000L
+        if (healing && (pct >= safeTh || healTooLong)) {
+            healing = false
+            bmp.recycle()
+            status = "الدم $pct% - رجوع لسلاح الهجوم"
+            tap("w1", Cfg.swapDelay(this).toLong())
+            return
+        }
+
+        val kind = if (healing) Cfg.KIND_HEAL else Cfg.KIND_ATTACK
+        val pick = pickSkill(kind, pct, now, bmp)
+        bmp.recycle()
+        if (pick < 0) {
+            status = if (healing) "الدم $pct% - واقف بسلاح الدفاع مستني العلاج" else "الدم $pct% - مستني مهارة ترجع"
+            handler.postDelayed(loop, 250)
+            return
+        }
+        status = "الدم $pct% - " + Cfg.sName(this, pick)
+        tap("s$pick", Cfg.sDelay(this, pick).toLong())
+    }
+
+    private fun pickExtra(dead: Boolean, now: Long): Int {
+        for (i in 0..2) {
+            if (!Cfg.eOn(this, i)) continue
+            if (Cfg.eDead(this, i) != dead) continue
+            val sec = Cfg.eSec(this, i)
+            if (sec <= 0) continue
+            if (now - lastExtra[i] < sec * 1000L) continue
+            lastExtra[i] = now
+            return i
+        }
+        return -1
+    }
+
+    /** يقرا الشاشة ويحاول يعرف نوع الهدف (عادي / كبير / شامبيون / مجموعة) */
+    private fun applyAuto(bmp: Bitmap, now: Long) {
+        if (!Cfg.autoMode(this)) return
+        if (now < nextActionAt) return
+        if (now - lastDetectAt < 2000L) return
+        lastDetectAt = now
+        val info = scanTargets(bmp)
+        val type = classify(info)
+        lastDetected = type
+        val p = Cfg.profileForTarget(this, type)
+        if (p >= 0 && p != Cfg.profile(this)) applyProfile(p)
+    }
+
+    private fun classify(info: TargetInfo): Int {
+        if (info.bars >= Cfg.groupCount(this)) return Cfg.TARGET_GROUP
+        if (info.maxW >= Cfg.champBar(this) / 100f) return Cfg.TARGET_CHAMP
+        if (info.maxW >= Cfg.bigBar(this) / 100f) return Cfg.TARGET_BIG
+        return Cfg.TARGET_NORMAL
+    }
+
+    /** اختبار: يقولك إيه اللي شايفه على الشاشة دلوقتي */
+    fun testTarget() {
+        capture { bmp ->
+            if (bmp == null) {
+                status = "مش قادر أقرا الشاشة"
+                return@capture
+            }
+            val info = scanTargets(bmp)
+            bmp.recycle()
+            val type = classify(info)
+            status = "أشرطة: " + info.bars + " | أعرض شريط: " + (info.maxW * 100).toInt() +
+                "% | النوع: " + Cfg.targetNames[type]
+            Toast.makeText(this, status, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /**
+     * يختار المهارة الجاهزة حسب الترتيب، الكولداون، شرط الدم، وحالة الأيقونة.
+     * يرجع رقم الخانة أو -1.
+     */
+    private fun pickSkill(kind: Int, pct: Int, now: Long, bmp: Bitmap): Int {
+        val list = Cfg.skills.filter { it.kind == kind && Cfg.sOn(this, it.id) }
+            .sortedWith(compareBy<Skill>({ Cfg.sOrd(this, it.id) }, { it.id }))
+        for (s in list) {
+            if (now - lastUse[s.id] < Cfg.sCd(this, s.id) * 1000L) continue
+            if (kind == Cfg.KIND_HEAL && pct >= Cfg.sHp(this, s.id)) continue
+            if (Cfg.iconCheck(this) && !iconReady(s.id, bmp)) continue
+            lastUse[s.id] = now
+            return s.id
+        }
+        return -1
+    }
+
+    /** ضغطة واحدة على مكان محفوظ، وبعدها يستنى waitAfter */
+    private fun tap(key: String, waitAfter: Long) {
+        val (w, h) = screenSize()
+        val px = Cfg.x(this, key) * w
+        val py = Cfg.y(this, key) * h
+        val path = Path().apply { moveTo(px, py) }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, Cfg.tapMs(this).toLong()))
+            .build()
+        tapping = true
+        nextActionAt = SystemClock.uptimeMillis() + waitAfter
+        val done = Runnable {
+            tapping = false
+            handler.removeCallbacks(loop)
+            handler.post(loop)
+        }
+        val ok = dispatchGesture(g, object : GestureResultCallback() {
+            override fun onCompleted(d: GestureDescription?) { handler.postDelayed(done, 30) }
+            override fun onCancelled(d: GestureDescription?) { handler.postDelayed(done, 30) }
+        }, null)
+        handler.postDelayed(done, 900)
+        if (!ok) handler.postDelayed(done, 120)
+    }
+
+    class TargetInfo(val bars: Int, val maxW: Float)
+
+    /** يدور على أشرطة الدم/الأسماء الحمرا في النص العلوي من الشاشة */
+    private fun scanTargets(bmp: Bitmap): TargetInfo {
+        val w = bmp.width
+        val h = bmp.height
+        val y0 = (Cfg.scanTop(this) * h / 100)
+        val y1 = (Cfg.scanBottom(this) * h / 100)
+        if (y1 <= y0 || w <= 0) return TargetInfo(0, 0f)
+        val minRun = (w * 0.03f).toInt().coerceAtLeast(8)
+        val bars = ArrayList<FloatArray>()
+        var y = y0
+        while (y < y1) {
+            var x = 0
+            while (x < w) {
+                if (isBarPixel(bmp.getPixel(x, y))) {
+                    val start = x
+                    while (x < w && isBarPixel(bmp.getPixel(x, y))) x++
+                    if (x - start >= minRun) {
+                        var merged = false
+                        for (b in bars) {
+                            if (y - b[2] <= 10f && start.toFloat() <= b[1] && x.toFloat() >= b[0]) {
+                                if (start.toFloat() < b[0]) b[0] = start.toFloat()
+                                if (x.toFloat() > b[1]) b[1] = x.toFloat()
+                                b[2] = y.toFloat()
+                                merged = true
+                                break
+                            }
+                        }
+                        if (!merged) bars.add(floatArrayOf(start.toFloat(), x.toFloat(), y.toFloat()))
+                    }
+                } else {
+                    x++
+                }
+            }
+            y += 4
+        }
+        var maxW = 0f
+        for (b in bars) {
+            val f = (b[1] - b[0]) / w
+            if (f > maxW) maxW = f
+        }
+        return TargetInfo(bars.size, maxW)
+    }
+
+    private fun isBarPixel(c: Int): Boolean {
+        val r = Color.red(c); val g = Color.green(c); val b = Color.blue(c)
+        return r >= 120 && r > g + 40 && r > b + 40
+    }
+
+    private fun isRed(c: Int): Boolean {
+        val r = Color.red(c); val g = Color.green(c); val b = Color.blue(c)
+        return r >= 90 && g < 95 && b < 95 && r > g * 2 && r > b * 2
+    }
+
+    /** يرجع نسبة الدم 0..1، أو -1 لو مش شايف الشريط */
+    private fun computeHp(bmp: Bitmap): Float {
+        val w = bmp.width; val h = bmp.height
+        val lx = (Cfg.x(this, "hp_left") * w).toInt()
+        val rx = (Cfg.x(this, "hp_right") * w).toInt()
+        val cy = (Cfg.y(this, "hp_left") * h).toInt()
+        if (rx - lx < 20) return -1f
+        var best = -1
+        for (dy in -3..3) {
+            val y = cy + dy
+            if (y < 0 || y >= h) continue
+            var x = minOf(rx, w - 1)
+            while (x >= lx) {
+                if (isRed(bmp.getPixel(x, y))) { if (x > best) best = x; break }
+                x--
+            }
+        }
+        if (best < 0) return -1f
+        return ((best - lx).toFloat() / (rx - lx)).coerceIn(0f, 1f)
+    }
+
+    /**
+     * تقريب لحالة الأيقونة: لو الأيقونة رمادية (في كولداون) متوسط التشبع بيبقى واطي.
+     * مش دقيق 100%، عشان كده اختياري من الإعدادات.
+     */
+    private fun iconReady(id: Int, bmp: Bitmap): Boolean {
+        val w = bmp.width; val h = bmp.height
+        val cx = (Cfg.x(this, "s$id") * w).toInt()
+        val cy = (Cfg.y(this, "s$id") * h).toInt()
+        val rx = (w * 0.016f).toInt().coerceAtLeast(4)
+        val ry = (h * 0.011f).toInt().coerceAtLeast(4)
+        var sum = 0.0
+        var n = 0
+        var yy = cy - ry
+        while (yy <= cy + ry) {
+            var xx = cx - rx
+            while (xx <= cx + rx) {
+                if (xx in 0 until w && yy in 0 until h) {
+                    val c = bmp.getPixel(xx, yy)
+                    val r = Color.red(c); val g = Color.green(c); val b = Color.blue(c)
+                    sum += (maxOf(r, g, b) - minOf(r, g, b)).toDouble()
+                    n++
+                }
+                xx += 2
+            }
+            yy += 2
+        }
+        if (n == 0) return true
+        return (sum / n) >= Cfg.iconSat(this)
+    }
+
+    /** اختبار: يقرا الدم مرة واحدة ويقولك الرقم */
+    fun testHp() {
+        if (Build.VERSION.SDK_INT < 30) {
+            Toast.makeText(this, "محتاج أندرويد 11 أو أحدث", Toast.LENGTH_LONG).show()
+            return
+        }
+        capture { bmp ->
+            var msg = "مش شايف شريط الدم. عايره من جديد"
+            if (bmp != null) {
+                val hp = computeHp(bmp)
+                if (hp >= 0f) msg = "الدم المقروء: ${(hp * 100).toInt()}%"
+                bmp.recycle()
+            }
+            status = msg
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** يظهر طبقة شفافة، وأول لمسة تتسجل كمكان للزرار (للبروفايل الحالي) */
+    fun startCalibration(key: String) {
+        removeOverlay()
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val tv = TextView(this).apply {
+            text = "اضغط على: " + Cfg.place(key).label
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0x66000000)
+            gravity = Gravity.CENTER
+            textSize = 20f
+            setOnTouchListener { _, e ->
+                if (e.action == MotionEvent.ACTION_DOWN) {
+                    val (w, h) = screenSize()
+                    Cfg.save(this@GameAccessibilityService, key, e.rawX / w, e.rawY / h)
+                    removeOverlay()
+                    Toast.makeText(this@GameAccessibilityService, "تم الحفظ", Toast.LENGTH_SHORT).show()
+                }
+                true
+            }
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT)
+        wm.addView(tv, lp)
+        overlay = tv
+    }
+
+    private fun removeOverlay() {
+        overlay?.let {
+            try {
+                (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it)
+            } catch (e: Exception) {
+            }
+        }
+        overlay = null
+    }
+
+    override fun onDestroy() {
+        stopBot()
+        hideFloating()
+        removeOverlay()
+        instance = null
+        super.onDestroy()
+    }
+}
