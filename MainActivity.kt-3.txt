@@ -1,0 +1,550 @@
+package com.example.smarthunt
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Typeface
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.Gravity
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+
+class MainActivity : Activity() {
+    private lateinit var statusView: TextView
+    private lateinit var profileView: TextView
+    private lateinit var skillBox: LinearLayout
+    private val skillCoords = HashMap<String, TextView>()
+    private val placeCoords = HashMap<String, TextView>()
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val refresh = object : Runnable {
+        override fun run() {
+            val svc = GameAccessibilityService.instance
+            statusView.text = if (svc == null)
+                "الحالة: فعّل خدمة Smart Hunt Assistant من إعدادات Accessibility الأول"
+            else
+                "الحالة: " + GameAccessibilityService.status
+            for ((key, tv) in skillCoords) {
+                tv.text = "%.3f , %.3f".format(Cfg.x(this@MainActivity, key), Cfg.y(this@MainActivity, key))
+            }
+            for ((key, tv) in placeCoords) {
+                tv.text = "%.3f , %.3f".format(Cfg.x(this@MainActivity, key), Cfg.y(this@MainActivity, key))
+            }
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        handler.removeCallbacks(refresh)
+        handler.post(refresh)
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(refresh)
+        super.onPause()
+    }
+
+    private fun dp(n: Int): Int = (n * resources.displayMetrics.density).toInt()
+
+    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+
+    private fun title(parent: LinearLayout, t: String) {
+        parent.addView(android.view.View(this).apply {
+            setBackgroundColor(0x22000000)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
+        })
+        parent.addView(TextView(this).apply {
+            text = t
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(14), 0, dp(4))
+        })
+    }
+
+    /** أيقونة الخانة اللي اتلقطت من اللعبة (لو موجودة) */
+    private fun iconBitmap(id: Int): Bitmap? {
+        val f = Cfg.iconFile(this, id)
+        if (!f.exists()) return null
+        return BitmapFactory.decodeFile(f.absolutePath)
+    }
+
+    private fun note(parent: LinearLayout, t: String) {
+        parent.addView(TextView(this).apply {
+            text = t
+            textSize = 12f
+            setPadding(0, dp(2), 0, dp(2))
+        })
+    }
+
+    private fun onText(et: EditText, cb: (Int) -> Unit) {
+        et.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) { cb(s.toString().toIntOrNull() ?: 0) }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+    }
+
+    private fun numRow(parent: LinearLayout, label: String, value: Int, cb: (Int) -> Unit) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(3), 0, dp(3))
+        }
+        row.addView(TextView(this).apply {
+            text = label
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val et = EditText(this).apply {
+            setText(value.toString())
+            inputType = InputType.TYPE_CLASS_NUMBER
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(dp(88), LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        onText(et, cb)
+        row.addView(et)
+        parent.addView(row)
+    }
+
+    private fun thresholdRow(parent: LinearLayout, label: String, value: Int, min: Int, max: Int, cb: (Int) -> Unit) {
+        val tv = TextView(this).apply { text = label + ": " + value + "%" }
+        parent.addView(tv)
+        parent.addView(SeekBar(this).apply {
+            this.max = max - min
+            progress = value - min
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = p + min
+                    tv.text = label + ": " + v + "%"
+                    cb(v)
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        })
+    }
+
+    private fun calibrate(key: String) {
+        val s = GameAccessibilityService.instance
+        if (s == null) {
+            toast("فعّل الخدمة الأول")
+            return
+        }
+        toast("افتح اللعبة دلوقتي")
+        handler.postDelayed({ s.startCalibration(key) }, 6000)
+    }
+
+    private fun updateProfileLabel() {
+        profileView.text = "البروفايل الحالي: " + Cfg.profileNames[Cfg.profile(this)]
+    }
+
+    private fun addSkillBlock(parent: LinearLayout, sk: Skill) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        top.addView(CheckBox(this).apply {
+            isChecked = Cfg.sOn(this@MainActivity, sk.id)
+            setOnCheckedChangeListener { _, v -> Cfg.setSOn(this@MainActivity, sk.id, v) }
+        })
+        val iv = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        val bmp = iconBitmap(sk.id)
+        if (bmp != null) iv.setImageBitmap(bmp)
+        top.addView(iv)
+        val nameField = EditText(this).apply {
+            setText(Cfg.sName(this@MainActivity, sk.id))
+            textSize = 15f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        nameField.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) { Cfg.setSName(this@MainActivity, sk.id, s.toString()) }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+        top.addView(nameField)
+        box.addView(top)
+
+        if (sk.kind == Cfg.KIND_ATTACK) {
+            box.addView(CheckBox(this).apply {
+                text = "بوف (تتضرب مرة كل الكولداون)"
+                isChecked = Cfg.sBuff(this@MainActivity, sk.id)
+                setOnCheckedChangeListener { _, v -> Cfg.setSBuff(this@MainActivity, sk.id, v) }
+            })
+        }
+        numRow(box, "الترتيب", Cfg.sOrd(this, sk.id)) { Cfg.setSOrd(this, sk.id, it) }
+        numRow(box, "التأخير بعد الضغطة (ملي ثانية)", Cfg.sDelay(this, sk.id)) { Cfg.setSDelay(this, sk.id, it) }
+        numRow(box, "الكولداون (ثانية)", Cfg.sCd(this, sk.id)) { Cfg.setSCd(this, sk.id, it) }
+        if (sk.kind == Cfg.KIND_HEAL) {
+            numRow(box, "استخدمها لما الدم أقل من %", Cfg.sHp(this, sk.id)) { Cfg.setSHp(this, sk.id, it) }
+        }
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val coord = TextView(this).apply {
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        skillCoords["s" + sk.id] = coord
+        row.addView(coord)
+        row.addView(Button(this).apply {
+            text = "معايرة"
+            setOnClickListener { calibrate("s" + sk.id) }
+        })
+        box.addView(row)
+        parent.addView(box)
+    }
+
+    private fun addPlaceRow(parent: LinearLayout, key: String, label: String) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        row.addView(TextView(this).apply { text = label; textSize = 14f })
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val coord = TextView(this).apply {
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        placeCoords[key] = coord
+        inner.addView(coord)
+        inner.addView(Button(this).apply {
+            text = "معايرة"
+            setOnClickListener { calibrate(key) }
+        })
+        row.addView(inner)
+        parent.addView(row)
+    }
+
+    private fun addExtraBlock(parent: LinearLayout, i: Int) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        top.addView(CheckBox(this).apply {
+            isChecked = Cfg.eOn(this@MainActivity, i)
+            setOnCheckedChangeListener { _, v -> Cfg.setEOn(this@MainActivity, i, v) }
+        })
+        val nameField = EditText(this).apply {
+            setText(Cfg.eName(this@MainActivity, i))
+            textSize = 15f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        nameField.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) { Cfg.setEName(this@MainActivity, i, s.toString()) }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+        top.addView(nameField)
+        box.addView(top)
+        numRow(box, "كل كام ثانية (0 = مقفول)", Cfg.eSec(this, i)) { Cfg.setESec(this, i, it) }
+        box.addView(CheckBox(this).apply {
+            text = "بس لما الدم صفر (بعث)"
+            isChecked = Cfg.eDead(this@MainActivity, i)
+            setOnCheckedChangeListener { _, v -> Cfg.setEDead(this@MainActivity, i, v) }
+        })
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val coord = TextView(this).apply {
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        placeCoords["e" + i] = coord
+        row.addView(coord)
+        row.addView(Button(this).apply {
+            text = "معايرة"
+            setOnClickListener { calibrate("e" + i) }
+        })
+        box.addView(row)
+        parent.addView(box)
+    }
+
+    private fun buildSkills() {
+        skillBox.removeAllViews()
+        skillCoords.clear()
+        title(skillBox, "مهارات الهجوم (بتتضرب وسلاح 1 في اليد)")
+        for (sk in Cfg.skills) if (sk.kind == Cfg.KIND_ATTACK) addSkillBlock(skillBox, sk)
+        title(skillBox, "مهارات العلاج (بتتضرب وسلاح 2 في اليد)")
+        for (sk in Cfg.skills) if (sk.kind == Cfg.KIND_HEAL) addSkillBlock(skillBox, sk)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        Cfg.migrateLegacy(this)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(20), dp(14), dp(24))
+        }
+
+        layout.addView(TextView(this).apply { text = "Smart Hunt Assistant 0.5"; textSize = 24f })
+        note(layout, "كل مهارة ليها ترتيب وتأخير وكولداون وشرط دم، وتقدر تسميها زي ما تحب. الإعدادات لكل شخصية لوحدها.")
+
+        title(layout, "الشخصية (البروفايل)")
+        profileView = TextView(this).apply { textSize = 17f }
+        layout.addView(profileView)
+        val prow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (p in 0 until Cfg.PROFILE_COUNT) {
+            prow.addView(Button(this).apply {
+                text = Cfg.profileNames[p]
+                setOnClickListener {
+                    Cfg.setProfile(this@MainActivity, p)
+                    recreate()
+                }
+            })
+        }
+        layout.addView(prow)
+        updateProfileLabel()
+        note(layout, "لما تبدل الشخصية الصفحة هتتقفل وتفتح لوحدها عشان تظهر أرقامها.")
+
+        val typeView = TextView(this).apply {
+            text = "نوع الهدف للبروفايل ده: " + Cfg.targetNames[Cfg.targetType(this@MainActivity, Cfg.profile(this@MainActivity))]
+            textSize = 14f
+            setPadding(0, dp(6), 0, 0)
+        }
+        layout.addView(typeView)
+        val trow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (t in 0 until Cfg.targetNames.size) {
+            trow.addView(Button(this).apply {
+                text = Cfg.targetNames[t]
+                textSize = 10f
+                setPadding(0, 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    Cfg.setTargetType(this@MainActivity, Cfg.profile(this@MainActivity), t)
+                    typeView.text = "نوع الهدف للبروفايل ده: " + Cfg.targetNames[t]
+                }
+            })
+        }
+        layout.addView(trow)
+        note(layout, "حدد نوع الهدف لكل بروفايل، والبوت يبدل لوحده لما يشوف النوع ده.")
+
+        val modeView = TextView(this).apply {
+            text = "الوضع: " + Cfg.modeNames[Cfg.mode(this@MainActivity)]
+            textSize = 14f
+            setPadding(0, dp(8), 0, 0)
+        }
+        layout.addView(modeView)
+        val mrow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (md in 0 until Cfg.modeNames.size) {
+            mrow.addView(Button(this).apply {
+                text = Cfg.modeNames[md]
+                textSize = 11f
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    Cfg.setMode(this@MainActivity, md)
+                    modeView.text = "الوضع: " + Cfg.modeNames[md]
+                }
+            })
+        }
+        layout.addView(mrow)
+        note(layout, "وضع الدعم: التطبيق مش بيضرب مهارات هجوم خالص. اللعبة (Auto) هي اللي بتقاتل، والتطبيق بس بيبدل لسلاح العلاج لما الدم ينزل، ويضرب البفات والجرعات.")
+
+        statusView = TextView(this).apply { textSize = 16f; setPadding(0, dp(14), 0, dp(6)) }
+        layout.addView(statusView)
+
+        layout.addView(Button(this).apply {
+            text = "1) فتح إعدادات Accessibility"
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        })
+        layout.addView(Button(this).apply {
+            text = "2) اختبار قراءة الدم (بعد 6 ثواني افتح اللعبة)"
+            setOnClickListener {
+                val s = GameAccessibilityService.instance
+                if (s == null) toast("فعّل الخدمة الأول")
+                else {
+                    toast("افتح اللعبة دلوقتي")
+                    handler.postDelayed({ s.testHp() }, 6000)
+                }
+            }
+        })
+        layout.addView(Button(this).apply {
+            text = "3) بدء / إيقاف البوت (بعد 6 ثواني ابدأ، افتح اللعبة)"
+            setOnClickListener {
+                val s = GameAccessibilityService.instance
+                if (s == null) toast("فعّل الخدمة الأول")
+                else if (GameAccessibilityService.running) s.stopBot()
+                else {
+                    toast("افتح اللعبة دلوقتي")
+                    handler.postDelayed({ s.startBot() }, 6000)
+                }
+            }
+        })
+
+        title(layout, "إعدادات عامة")
+        thresholdRow(layout, "ابدأ العلاج لما الدم ينزل عن", Cfg.healTh(this), 10, 90) { Cfg.setHealTh(this, it) }
+        thresholdRow(layout, "ارجع للهجوم لما الدم يوصل", Cfg.safeTh(this), 30, 100) { Cfg.setSafeTh(this, it) }
+        numRow(layout, "مدة الضغطة (ملي ثانية)", Cfg.tapMs(this)) { Cfg.setTapMs(this, it) }
+        numRow(layout, "وقفة زيادة بعد كل ضغطة مهارة (ملي ثانية)", Cfg.pauseMs(this)) { Cfg.setPauseMs(this, it) }
+        numRow(layout, "الوقت بعد تبديل السلاح (ملي ثانية)", Cfg.swapDelay(this)) { Cfg.setSwapDelay(this, it) }
+        numRow(layout, "كل قد إيه يقرا الدم (ملي ثانية)", Cfg.readMs(this)) { Cfg.setReadMs(this, it) }
+        numRow(layout, "مدة الجلسة بالدقايق (0 = من غير حد)", Cfg.sessionMin(this)) { Cfg.setSessionMin(this, it) }
+        numRow(layout, "يقف بعد كام موتة (0 = مايقفش)", Cfg.maxDeaths(this)) { Cfg.setMaxDeaths(this, it) }
+        numRow(layout, "أقل وقت يفضل على نفس السلاح (ملي ثانية)", Cfg.minDwellMs(this)) { Cfg.setMinDwellMs(this, it) }
+        numRow(layout, "أقصى تبديل سلاح في الدقيقة", Cfg.maxSwitchPerMin(this)) { Cfg.setMaxSwitchPerMin(this, it) }
+        layout.addView(CheckBox(this).apply {
+            text = "اسأل الأيقونة الأول: لو رمادية (كولداون) متضغطهاش"
+            isChecked = Cfg.iconCheck(this@MainActivity)
+            setOnCheckedChangeListener { _, v -> Cfg.setIconCheck(this@MainActivity, v) }
+        })
+        numRow(layout, "حساسية قراءة الأيقونة (0-120)", Cfg.iconSat(this)) { Cfg.setIconSat(this, it) }
+
+        title(layout, "الوضع التلقائي (نوع الهدف)")
+        layout.addView(CheckBox(this).apply {
+            text = "بدّل البروفايل لوحده حسب نوع الهدف"
+            isChecked = Cfg.autoMode(this@MainActivity)
+            setOnCheckedChangeListener { _, v -> Cfg.setAutoMode(this@MainActivity, v) }
+        })
+        layout.addView(CheckBox(this).apply {
+            text = "زرار صغير فوق في اللعبة يبين الوضع (اختياري)"
+            isChecked = Cfg.chipOn(this@MainActivity)
+            setOnCheckedChangeListener { _, v -> Cfg.setChipOn(this@MainActivity, v) }
+        })
+        numRow(layout, "كبير: أعرض شريط أكبر من % من الشاشة", Cfg.bigBar(this)) { Cfg.setBigBar(this, it) }
+        numRow(layout, "شامبيون: أعرض شريط أكبر من % من الشاشة", Cfg.champBar(this)) { Cfg.setChampBar(this, it) }
+        numRow(layout, "مجموعة: عدد الأشرطة أكبر من أو يساوي", Cfg.groupCount(this)) { Cfg.setGroupCount(this, it) }
+        numRow(layout, "اقرا من % من ارتفاع الشاشة", Cfg.scanTop(this)) { Cfg.setScanTop(this, it) }
+        numRow(layout, "لحد % من ارتفاع الشاشة", Cfg.scanBottom(this)) { Cfg.setScanBottom(this, it) }
+        layout.addView(Button(this).apply {
+            text = "اختبار: إيه نوع الهدف اللي شايفه دلوقتي"
+            setOnClickListener {
+                val s = GameAccessibilityService.instance
+                if (s == null) toast("فعّل الخدمة الأول")
+                else {
+                    toast("افتح اللعبة دلوقتي")
+                    handler.postDelayed({ s.testTarget() }, 6000)
+                }
+            }
+        })
+
+        skillBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        layout.addView(skillBox)
+        buildSkills()
+
+        title(layout, "أماكن تانية")
+        for (key in arrayOf("hp_left", "hp_right", "w1", "w2")) {
+            addPlaceRow(layout, key, Cfg.place(key).label)
+        }
+
+        title(layout, "الجرعات (مقفولة افتراضيًا)")
+        note(layout, "اللعبة نفسها فيها استخدام تلقائي للجرعات من إعدادات القتال. لو شغلتها من هناك مش محتاج تشغلها هنا.")
+        layout.addView(CheckBox(this).apply {
+            text = "جرعة الدم"
+            isChecked = Cfg.potHpOn(this@MainActivity)
+            setOnCheckedChangeListener { _, v -> Cfg.setPotHpOn(this@MainActivity, v) }
+        })
+        numRow(layout, "جرعة الدم لما الدم أقل من %", Cfg.potHpTh(this)) { Cfg.setPotHpTh(this, it) }
+        numRow(layout, "كل كام ثانية جرعة الدم", Cfg.potHpCd(this)) { Cfg.setPotHpCd(this, it) }
+        addPlaceRow(layout, "p_hp", Cfg.place("p_hp").label)
+        layout.addView(CheckBox(this).apply {
+            text = "جرعة المانا"
+            isChecked = Cfg.potMpOn(this@MainActivity)
+            setOnCheckedChangeListener { _, v -> Cfg.setPotMpOn(this@MainActivity, v) }
+        })
+        numRow(layout, "جرعة المانا لما المانا أقل من %", Cfg.potMpTh(this)) { Cfg.setPotMpTh(this, it) }
+        numRow(layout, "كل كام ثانية جرعة المانا", Cfg.potMpCd(this)) { Cfg.setPotMpCd(this, it) }
+        addPlaceRow(layout, "p_mp", Cfg.place("p_mp").label)
+        addPlaceRow(layout, "mp_left", Cfg.place("mp_left").label)
+        addPlaceRow(layout, "mp_right", Cfg.place("mp_right").label)
+
+        title(layout, "المشي (اختياري - مقفول)")
+        layout.addView(CheckBox(this).apply {
+            text = "شغل المشي التلقائي"
+            isChecked = Cfg.walkOn(this@MainActivity)
+            setOnCheckedChangeListener { _, v -> Cfg.setWalkOn(this@MainActivity, v) }
+        })
+        note(layout, "لو اللعبة فيها Auto/Move شغله منها، ده أحسن. المشي هنا سحب على عصا الحركة وممكن يمشي في حيطة.")
+        numRow(layout, "الاتجاه (0 فوق، 1 فوق يمين، 2 يمين، 3 تحت يمين، 4 تحت، 5 تحت شمال، 6 شمال، 7 فوق شمال)", Cfg.walkDir(this)) { Cfg.setWalkDir(this, it) }
+        numRow(layout, "مدة السحب (ملي ثانية)", Cfg.walkHoldMs(this)) { Cfg.setWalkHoldMs(this, it) }
+        numRow(layout, "كل كام ثانية يمشي (0 = مقفول)", Cfg.walkEverySec(this)) { Cfg.setWalkEverySec(this, it) }
+        addPlaceRow(layout, "joy", Cfg.place("joy").label)
+
+        title(layout, "أزرار إضافية (هدف تالي / غنائم / بعث)")
+        for (i in 0..2) addExtraBlock(layout, i)
+
+        title(layout, "أدوات")
+        layout.addView(Button(this).apply {
+            text = "التقط أيقونات المهارات (افتح اللعبة، وبعد 6 ثواني)"
+            setOnClickListener {
+                val s = GameAccessibilityService.instance
+                if (s == null) toast("فعّل الخدمة الأول")
+                else {
+                    toast("افتح اللعبة دلوقتي")
+                    handler.postDelayed({
+                        s.captureIcons { n ->
+                            toast("اتحفظ " + n + " أيقونة")
+                            buildSkills()
+                        }
+                    }, 6000)
+                }
+            }
+        })
+        layout.addView(Button(this).apply {
+            text = "معايرة سريعة: دوس على المهارات بالترتيب (14 دوسة)"
+            setOnClickListener {
+                val s = GameAccessibilityService.instance
+                if (s == null) toast("فعّل الخدمة الأول")
+                else {
+                    toast("افتح اللعبة دلوقتي")
+                    handler.postDelayed({ s.startQuickCalibration() }, 6000)
+                }
+            }
+        })
+        layout.addView(Button(this).apply {
+            text = "انسخ أماكن الأزرار من البروفايل التاني"
+            setOnClickListener {
+                Cfg.copyPlaces(this@MainActivity, 1 - Cfg.profile(this@MainActivity))
+                toast("تم النسخ. راجع الأماكن")
+            }
+        })
+        layout.addView(Button(this).apply {
+            text = "رجوع للقيم الافتراضية للبروفايل الحالي"
+            setOnClickListener {
+                Cfg.resetProfile(this@MainActivity)
+                recreate()
+            }
+        })
+        note(layout, "نصيحة: فعّل Auto والهدف التلقائي من إعدادات القتال في اللعبة (المسافة + تجاهل العمالقة/الأبطال + البوتات التلقائية)، وخلي التطبيق يضغط المهارات بس.")
+        note(layout, "المعايرة: دوس معايرة، وفي خلال 6 ثواني افتح اللعبة بالعرض، هتظهر طبقة شفافة، دوس على المكان مرة واحدة.")
+        note(layout, "تنبيه: اللعبة ممكن تعتبر الأتمتة مخالفة، استخدمها على مسؤوليتك.")
+
+        setContentView(ScrollView(this).apply { addView(layout) })
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+}
